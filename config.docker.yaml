@@ -1,0 +1,28 @@
+# Configuration used by docker-compose.yml.
+#
+# The OpenCode CLI data directory is mounted at /opencode read-only; the
+# proxy opens opencode.db with mode=ro and never writes to it.
+listen:
+  addr: "0.0.0.0:8787"
+  # Set SAFEPROXY_CLIENT_TOKEN to enable a second factor between the agent
+  # and the proxy. Empty means no client authentication.
+  token_env: SAFEPROXY_CLIENT_TOKEN
+
+upstreams:
+  opencode:
+    auth:
+      db: "/opencode/opencode.db"
+      auth_json: "/opencode/auth.json"
+      ttl: 60s
+  deepseek:
+    auth:
+      source: auto
+      env: DEEPSEEK_API_KEY
+      # Instead of an environment variable, mount ~/.dsh/.credentials.yaml at
+      # /dsh/.credentials.yaml and use:
+      # source: dsh_credentials
+      # name: DEEPSEEK_API_KEY
+      # path: "/dsh/.credentials.yaml"
+
+routing:
+  default_upstream: opencode

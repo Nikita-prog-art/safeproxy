@@ -1,0 +1,60 @@
+# safeproxy in its own container.
+#
+# The agent must join the external "safeproxy_agents" network (see
+# examples/agent-compose.yaml) and use http://safeproxy:8787/v1. The proxy is
+# deliberately not published on the host.
+#
+# Before `docker compose up`:
+#   export DEEPSEEK_API_KEY=...                 # or use auth.dsh_credentials
+#   export OPENCODE_DATA_DIR="$HOME/.local/share/opencode"
+#   export SAFEPROXY_UID="$(id -u)" SAFEPROXY_GID="$(id -g)"
+#
+# Optional:
+#   export OPENCODE_GO_OAUTH_TOKEN=...          # static override for the store
+#   export SAFEPROXY_CLIENT_TOKEN=...           # enable client auth
+
+services:
+  safeproxy:
+    build:
+      context: .
+      args:
+        VERSION: ${SAFEPROXY_VERSION:-dev}
+    image: safeproxy:local
+    container_name: safeproxy
+    restart: unless-stopped
+    command: ["--config", "/etc/safeproxy/config.yaml"]
+    user: "${SAFEPROXY_UID:-1000}:${SAFEPROXY_GID:-1000}"
+    read_only: true
+    tmpfs:
+      - /tmp:size=512m,mode=1777
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    environment:
+      DEEPSEEK_API_KEY: ${DEEPSEEK_API_KEY:-}
+      OPENCODE_GO_OAUTH_TOKEN: ${OPENCODE_GO_OAUTH_TOKEN:-}
+      SAFEPROXY_CLIENT_TOKEN: ${SAFEPROXY_CLIENT_TOKEN:-}
+    volumes:
+      - ${OPENCODE_DATA_DIR:-${HOME}/.local/share/opencode}:/opencode:ro
+      - ./config.docker.yaml:/etc/safeproxy/config.yaml:ro
+      # Mount this only if config.docker.yaml uses auth.source=dsh_credentials:
+      # - ${DSH_CREDENTIALS:-${HOME}/.dsh/.credentials.yaml}:/dsh/.credentials.yaml:ro
+    networks:
+      - default
+      - agents
+    healthcheck:
+      test: ["CMD", "/usr/local/bin/safeproxy", "healthcheck", "--url", "http://127.0.0.1:8787/healthz"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 5s
+    # Do not publish the port. If you need host access for debugging, bind it
+    # to loopback only:
+    # ports:
+    #   - "127.0.0.1:8787:8787"
+
+networks:
+  agents:
+    name: safeproxy_agents
+    internal: true

@@ -1,0 +1,26 @@
+# Example agent container. It joins the proxy's internal network and has no
+# route to the internet of its own: the only reachable service is safeproxy.
+#
+#   docker compose -f examples/agent-compose.yaml up -d
+#   docker compose -f examples/agent-compose.yaml exec agent \
+#     wget -qO- http://safeproxy:8787/healthz
+services:
+  agent:
+    image: alpine:3.20
+    command: ["sleep", "infinity"]
+    environment:
+      OPENAI_BASE_URL: http://safeproxy:8787/v1
+      OPENAI_API_KEY: unused
+    networks:
+      - agents
+    # For a proxy running on the host instead of in compose, remove the
+    # networks block and use:
+    # network_mode: bridge
+    # extra_hosts:
+    #   - "host.docker.internal:host-gateway"
+    # OPENAI_BASE_URL: http://host.docker.internal:8787/v1
+
+networks:
+  agents:
+    external: true
+    name: safeproxy_agents

@@ -1,0 +1,10 @@
+.git
+.github
+.cache
+bin
+.env
+coverage.out
+README.md
+LICENSE
+examples
+config.example.yaml

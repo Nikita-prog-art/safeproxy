@@ -1,0 +1,111 @@
+# safeproxy example configuration.
+#
+# Every field shown here is optional; the defaults are the values below.
+# A secret may be supplied as environment, file, literal, DSH credential ref,
+# or (for OpenCode) the live CLI store. Prefer environment or file in
+# containers.
+
+listen:
+  # Loopback by default. In Docker use 0.0.0.0:8787 on a private network.
+  addr: "127.0.0.1:8787"
+  # Optional second factor for the agent -> proxy hop. This is not an upstream
+  # credential: leaking it lets someone spend credits through this proxy, but
+  # never reveals the OpenCode or DeepSeek key. Off by default.
+  # token: "change-me"
+  # token_env: SAFEPROXY_CLIENT_TOKEN
+  # tls_cert: "/etc/safeproxy/tls.crt"
+  # tls_key: "/etc/safeproxy/tls.key"
+
+server:
+  read_header_timeout: 15s
+  idle_timeout: 120s
+  shutdown_timeout: 10s
+  # Hard cap for a request body. Bodies larger than 4 MiB spill to a private
+  # temp file instead of RAM; bodies larger than this are rejected with 413.
+  max_request_bytes: 268435456
+  response_header_timeout: 120s
+  dial_timeout: 10s
+  tls_handshake_timeout: 10s
+  idle_conn_timeout: 90s
+  max_idle_conns: 100
+  max_idle_conns_per_host: 16
+  models_cache_ttl: 5m
+  access_log: true
+
+log:
+  level: info   # debug | info | warn | error
+  format: text  # text | json
+
+upstreams:
+  opencode:
+    base_url: "https://opencode.ai/inference/go/openai/v1"
+    # Public model catalogue for this subscription. The inference endpoint
+    # itself has no /models route.
+    models_url: "https://opencode.ai/zen/go/v1/models"
+    auth:
+      # auto: token > file > non-empty env > live OpenCode store.
+      # Other values: static | env | file | dsh_credentials | opencode_store.
+      source: auto
+      env: OPENCODE_GO_OAUTH_TOKEN
+      # token: "st_..."
+      # file: "/run/secrets/opencode_token"
+      # DSH credential store alternative:
+      # source: dsh_credentials
+      # name: OPENCODE_GO_OAUTH_TOKEN
+      # path: "/home/you/.dsh/.credentials.yaml"
+      # Explicit live-store paths; empty means discover
+      # $OPENCODE_DB, $XDG_DATA_HOME/opencode, or ~/.local/share/opencode.
+      db: ""
+      auth_json: ""
+      ttl: 60s
+    headers:
+      x-opencode-client: cli
+    # Static fallback when the live credential has no metadata.orgID.
+    org_id: ""
+    session:
+      enabled: true
+      header: x-opencode-session
+      # Precedence for inbound affinity ids. Invalid values are ignored.
+      from_headers:
+        - x-opencode-session
+        - x-safeproxy-session
+        - x-session-id
+      from_cache_key: prompt_cache_key
+      # derived: stable hash of the conversation opening; random: per request;
+      # skip: send no header (the gateway may reject the request).
+      fallback: derived
+      strip_session_prefix: false
+      native_headers: false
+      max_length: 200
+
+  deepseek:
+    base_url: "https://api.deepseek.com"
+    auth:
+      source: auto
+      env: DEEPSEEK_API_KEY
+      # file: "/run/secrets/deepseek_key"
+      # token: "sk-..."
+      # DSH credential store alternative:
+      # source: dsh_credentials
+      # name: DEEPSEEK_API_KEY
+      # path: "/home/you/.dsh/.credentials.yaml"
+    headers: {}
+    session:
+      enabled: false
+
+routing:
+  # Anything not matched below goes here.
+  default_upstream: opencode
+  # Exact model id -> upstream. Namespaced models ("deepseek/…") are handled
+  # by prefixes and have the prefix stripped before forwarding.
+  models:
+    deepseek-chat: deepseek
+    deepseek-reasoner: deepseek
+    deepseek-flash: deepseek
+    deepseek-v4-pro: deepseek
+  prefixes:
+    opencode: opencode
+    deepseek: deepseek
+  # Optional model policy. Patterns use path.Match syntax; deny wins.
+  allow_models: []
+  deny_models: []
