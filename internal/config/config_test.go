@@ -16,6 +16,9 @@ func TestDefaults(t *testing.T) {
 	if cfg.Server.MaxRequestBytes != 256<<20 {
 		t.Fatalf("max request bytes = %d", cfg.Server.MaxRequestBytes)
 	}
+	if !cfg.Server.UseEnvProxy {
+		t.Fatal("use_env_proxy should default to true")
+	}
 	opencode := cfg.Upstreams["opencode"]
 	if opencode.BaseURL != "https://opencode.ai/inference/go/openai/v1" {
 		t.Fatalf("opencode base = %q", opencode.BaseURL)
@@ -142,6 +145,13 @@ func TestValidateRejectsUnsafeConfiguration(t *testing.T) {
 			c.Upstreams["opencode"] = u
 		}, "managed by the proxy"},
 		{"empty max body", func(c *Config) { c.Server.MaxRequestBytes = 0 }, "max_request_bytes"},
+		{"bad proxy scheme", func(c *Config) { c.Server.ProxyURL = "ftp://proxy:21" }, "http, https, socks5, or socks5h"},
+		{"bad proxy url", func(c *Config) { c.Server.ProxyURL = "://bad" }, "proxy_url"},
+		{"base url userinfo", func(c *Config) {
+			u := c.Upstreams["opencode"]
+			u.BaseURL = "https://user:pass@example.test/v1"
+			c.Upstreams["opencode"] = u
+		}, "userinfo"},
 		{"bad log level", func(c *Config) { c.Log.Level = "loud" }, "log.level"},
 		{"bad auth source", func(c *Config) {
 			u := c.Upstreams["opencode"]
@@ -179,6 +189,34 @@ func TestWarnings(t *testing.T) {
 		if strings.Contains(warning, "without listen.token") {
 			t.Fatalf("unexpected loopback warning: %s", warning)
 		}
+	}
+}
+
+func TestProxyURLErrorDoesNotLeakCredentials(t *testing.T) {
+	cfg := Default()
+	cfg.Server.ProxyURL = "http://user:supersecret@[::bad"
+	err := cfg.Validate()
+	if err == nil {
+		t.Fatal("malformed proxy URL accepted")
+	}
+	if strings.Contains(err.Error(), "supersecret") {
+		t.Fatalf("validation error leaks proxy credentials: %v", err)
+	}
+}
+
+func TestWarningsForDisabledEnvProxy(t *testing.T) {
+	t.Setenv("HTTPS_PROXY", "http://proxy:3128")
+	cfg := Default()
+	cfg.Listen.Addr = "127.0.0.1:8787"
+	cfg.Server.UseEnvProxy = false
+	found := false
+	for _, warning := range cfg.Warnings() {
+		if strings.Contains(warning, "use_env_proxy is false") {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("warnings = %#v", cfg.Warnings())
 	}
 }
 

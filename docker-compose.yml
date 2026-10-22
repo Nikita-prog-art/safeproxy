@@ -35,6 +35,17 @@ services:
       DEEPSEEK_API_KEY: ${DEEPSEEK_API_KEY:-}
       OPENCODE_GO_OAUTH_TOKEN: ${OPENCODE_GO_OAUTH_TOKEN:-}
       SAFEPROXY_CLIENT_TOKEN: ${SAFEPROXY_CLIENT_TOKEN:-}
+      # Upstream egress proxy. These are deliberately SAFEPROXY_-prefixed:
+      # a host HTTP_PROXY often points at 127.0.0.1, which is not the host
+      # from inside this container. Use host.docker.internal (and uncomment
+      # extra_hosts below) or an address reachable on the Docker network.
+      # For HTTPS upstreams the bearer stays inside TLS.
+      HTTP_PROXY: ${SAFEPROXY_HTTP_PROXY:-}
+      HTTPS_PROXY: ${SAFEPROXY_HTTPS_PROXY:-}
+      NO_PROXY: ${SAFEPROXY_NO_PROXY:-}
+    # If the proxy runs on the Docker host, uncomment this:
+    # extra_hosts:
+    #   - "host.docker.internal:host-gateway"
     volumes:
       - ${OPENCODE_DATA_DIR:-${HOME}/.local/share/opencode}:/opencode:ro
       - ./config.docker.yaml:/etc/safeproxy/config.yaml:ro

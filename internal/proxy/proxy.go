@@ -47,6 +47,7 @@ type Proxy struct {
 	client      *http.Client
 	models      *modelsCache
 	version     string
+	proxyMode   string
 }
 
 type requestInfo struct {
@@ -165,8 +166,14 @@ func New(cfg *config.Config, logger *slog.Logger, version string) (*Proxy, error
 		}
 	}
 
+	proxyFunc, proxyMode, err := buildProxy(cfg.Server)
+	if err != nil {
+		return nil, err
+	}
+	p.proxyMode = proxyMode
+
 	transport := &http.Transport{
-		Proxy: nil,
+		Proxy: proxyFunc,
 		DialContext: (&net.Dialer{
 			Timeout:   cfg.Server.DialTimeout.Std(),
 			KeepAlive: 30 * time.Second,
@@ -195,6 +202,24 @@ func (p *Proxy) Close() {
 	if p.client != nil {
 		p.client.CloseIdleConnections()
 	}
+}
+
+// ProxyMode describes the upstream transport without disclosing the proxy URL.
+func (p *Proxy) ProxyMode() string { return p.proxyMode }
+
+func buildProxy(server config.Server) (func(*http.Request) (*url.URL, error), string, error) {
+	if server.ProxyURL != "" {
+		parsed, err := url.Parse(server.ProxyURL)
+		if err != nil {
+			// A malformed proxy URL may contain credentials; do not quote it.
+			return nil, "", fmt.Errorf("server.proxy_url is not a valid URL")
+		}
+		return http.ProxyURL(parsed), "explicit", nil
+	}
+	if server.UseEnvProxy {
+		return http.ProxyFromEnvironment, "environment", nil
+	}
+	return nil, "direct", nil
 }
 
 // Describe returns a startup summary safe to log.
@@ -402,11 +427,11 @@ func (p *Proxy) handleInference(w http.ResponseWriter, r *http.Request, selected
 		info.Err = err.Error()
 		var credentialErr *credentialFailure
 		if errors.As(err, &credentialErr) {
-			p.log.Warn("upstream credential unavailable", "request_id", info.ID, "upstream", upstream.Name, "error", credentialErr.err)
+			p.log.Warn("upstream credential unavailable", "request_id", info.ID, "upstream", upstream.Name, "error", redactUserinfo(credentialErr.err.Error()))
 			writeAPIError(w, http.StatusServiceUnavailable, "upstream_auth_unavailable", "the upstream credential is unavailable; check safeproxy logs")
 			return
 		}
-		p.log.Warn("upstream request failed", "request_id", info.ID, "upstream", upstream.Name, "error", err)
+		p.log.Warn("upstream request failed", "request_id", info.ID, "upstream", upstream.Name, "error", redactUserinfo(err.Error()))
 		status := http.StatusBadGateway
 		var netErr net.Error
 		if errors.As(err, &netErr) && netErr.Timeout() {
@@ -456,7 +481,7 @@ func (p *Proxy) sendWithAuthRetry(ctx context.Context, upstream *Upstream, endpo
 	upstream.Auth.Invalidate()
 	refreshed, refreshErr := upstream.Auth.Get(ctx)
 	if refreshErr != nil {
-		p.log.Warn("credential refresh after 401 failed", "request_id", info.ID, "upstream", upstream.Name, "error", refreshErr)
+		p.log.Warn("credential refresh after 401 failed", "request_id", info.ID, "upstream", upstream.Name, "error", redactUserinfo(refreshErr.Error()))
 		return response, nil
 	}
 	if refreshed.Bearer == credential.Bearer {
@@ -475,7 +500,7 @@ func (p *Proxy) sendWithAuthRetry(ctx context.Context, upstream *Upstream, endpo
 	p.log.Info("retrying upstream request after 401 with the refreshed credential", "request_id", info.ID, "upstream", upstream.Name)
 	retried, retryErr := p.send(ctx, upstream, endpoint, clientRequest, spool, refreshed, sessionValue, info)
 	if retryErr != nil {
-		p.log.Warn("retry after 401 failed", "request_id", info.ID, "upstream", upstream.Name, "error", retryErr)
+		p.log.Warn("retry after 401 failed", "request_id", info.ID, "upstream", upstream.Name, "error", redactUserinfo(retryErr.Error()))
 		return rebuiltResponse(originalStatus, originalStatusText, originalHeaders, body), nil
 	}
 	return retried, nil
@@ -556,7 +581,7 @@ func (p *Proxy) relay(w http.ResponseWriter, response *http.Response, info *requ
 
 	flusher, _ := w.(http.Flusher)
 	if _, err := io.Copy(flushWriter{w: w, f: flusher}, response.Body); err != nil && !errors.Is(err, context.Canceled) {
-		p.log.Debug("response copy ended early", "request_id", info.ID, "error", err)
+		p.log.Debug("response copy ended early", "request_id", info.ID, "error", redactUserinfo(err.Error()))
 	}
 }
 
@@ -587,7 +612,7 @@ func (p *Proxy) logAccess(r *http.Request, info *requestInfo, writer *statusWrit
 		attributes = append(attributes, "session", logValue(info.Session, 256))
 	}
 	if info.Err != "" {
-		attributes = append(attributes, "error", logValue(info.Err, 1024))
+		attributes = append(attributes, "error", logValue(redactUserinfo(info.Err), 1024))
 	}
 	level := slog.LevelInfo
 	if writer.Status() >= http.StatusInternalServerError {

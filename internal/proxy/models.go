@@ -86,8 +86,8 @@ func (p *Proxy) handleModels(w http.ResponseWriter, r *http.Request, selected ro
 		upstream := p.upstreams[name]
 		entries, err := p.fetchModels(r.Context(), upstream)
 		if err != nil {
-			failures = append(failures, name+": "+err.Error())
-			p.log.Warn("model listing failed", "request_id", info.ID, "upstream", name, "error", err)
+			failures = append(failures, name+": "+redactUserinfo(err.Error()))
+			p.log.Warn("model listing failed", "request_id", info.ID, "upstream", name, "error", redactUserinfo(err.Error()))
 			continue
 		}
 		used = append(used, name)

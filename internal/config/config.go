@@ -97,6 +97,14 @@ type Server struct {
 	MaxIdleConnsPerHost   int      `yaml:"max_idle_conns_per_host"`
 	ModelsCacheTTL        Duration `yaml:"models_cache_ttl"`
 	AccessLog             bool     `yaml:"access_log"`
+	// UseEnvProxy routes upstream requests through HTTP_PROXY, HTTPS_PROXY,
+	// and NO_PROXY. For HTTPS upstreams the bearer stays inside TLS, so the
+	// proxy sees the host but not the credential.
+	UseEnvProxy bool `yaml:"use_env_proxy"`
+	// ProxyURL is an explicit proxy and takes precedence over the environment.
+	// Supported schemes: http, https, socks5, socks5h. Credentials in the URL
+	// are used for Proxy-Authorization and are never logged.
+	ProxyURL string `yaml:"proxy_url"`
 }
 
 // Log controls structured logging.
@@ -193,6 +201,7 @@ func Default() *Config {
 			MaxIdleConnsPerHost:   16,
 			ModelsCacheTTL:        Duration(5 * time.Minute),
 			AccessLog:             true,
+			UseEnvProxy:           true,
 		},
 		Log: Log{
 			Level:  "info",
@@ -367,6 +376,22 @@ func (c *Config) Validate() error {
 	if c.Server.ModelsCacheTTL.Std() < 0 {
 		return fmt.Errorf("server.models_cache_ttl must not be negative")
 	}
+	if c.Server.ProxyURL != "" {
+		proxyURL, err := url.Parse(c.Server.ProxyURL)
+		if err != nil {
+			// Do not wrap: a malformed proxy URL may include credentials, and
+			// url.Parse's error quotes the input.
+			return fmt.Errorf("server.proxy_url is not a valid URL")
+		}
+		switch proxyURL.Scheme {
+		case "http", "https", "socks5", "socks5h":
+		default:
+			return fmt.Errorf("server.proxy_url must use http, https, socks5, or socks5h")
+		}
+		if proxyURL.Host == "" {
+			return fmt.Errorf("server.proxy_url must include a host")
+		}
+	}
 	switch strings.ToLower(c.Log.Level) {
 	case "debug", "info", "warn", "warning", "error":
 	default:
@@ -435,16 +460,22 @@ func validateUpstream(name string, upstream Upstream) error {
 	if parsed.Host == "" {
 		return fmt.Errorf("upstream %q: base_url must include a host", name)
 	}
+	if parsed.User != nil {
+		return fmt.Errorf("upstream %q: base_url must not contain userinfo; use auth instead", name)
+	}
 	if parsed.RawQuery != "" || parsed.Fragment != "" {
 		return fmt.Errorf("upstream %q: base_url must not carry a query or fragment", name)
 	}
 	if upstream.ModelsURL != "" {
 		modelsURL, err := url.Parse(upstream.ModelsURL)
 		if err != nil {
-			return fmt.Errorf("upstream %q: models_url: %w", name, err)
+			return fmt.Errorf("upstream %q: models_url is not a valid URL", name)
 		}
 		if (modelsURL.Scheme != "http" && modelsURL.Scheme != "https") || modelsURL.Host == "" {
 			return fmt.Errorf("upstream %q: models_url must be an absolute http(s) URL", name)
+		}
+		if modelsURL.User != nil {
+			return fmt.Errorf("upstream %q: models_url must not contain userinfo; use auth instead", name)
 		}
 	}
 	switch upstream.Auth.Source {
@@ -526,6 +557,12 @@ func (c *Config) Warnings() []string {
 	if c.Listen.TokenEnv != "" && c.Listen.Token == "" {
 		out = append(out, fmt.Sprintf("listen.token_env %q is set but empty: client authentication is disabled", c.Listen.TokenEnv))
 	}
+	if !c.Server.UseEnvProxy && c.Server.ProxyURL == "" && envProxyConfigured() {
+		out = append(out, "use_env_proxy is false: HTTP_PROXY/HTTPS_PROXY are ignored for upstream requests")
+	}
+	if c.Server.ProxyURL != "" && envProxyConfigured() {
+		out = append(out, "server.proxy_url is set: HTTP_PROXY/HTTPS_PROXY are ignored for upstream requests")
+	}
 	for name, upstream := range c.Upstreams {
 		if upstream.Disabled {
 			continue
@@ -558,6 +595,15 @@ func envLabel(name string) string {
 		return "auth.token"
 	}
 	return name
+}
+
+func envProxyConfigured() bool {
+	for _, name := range []string{"HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy"} {
+		if strings.TrimSpace(os.Getenv(name)) != "" {
+			return true
+		}
+	}
+	return false
 }
 
 func isLoopbackHost(host string) bool {

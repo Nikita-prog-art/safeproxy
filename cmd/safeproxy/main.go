@@ -83,6 +83,7 @@ func run(args []string) int {
 	if *check {
 		fmt.Println("configuration ok")
 		fmt.Println("listen:", cfg.Listen.Addr)
+		fmt.Println("upstream proxy:", handler.ProxyMode())
 		for _, line := range handler.Describe() {
 			fmt.Println("upstream:", line)
 		}
@@ -92,7 +93,7 @@ func run(args []string) int {
 		return 0
 	}
 
-	logger.Info("starting safeproxy", "version", version.String(), "listen", cfg.Listen.Addr)
+	logger.Info("starting safeproxy", "version", version.String(), "listen", cfg.Listen.Addr, "upstream_proxy", handler.ProxyMode())
 	for _, line := range handler.Describe() {
 		logger.Info("upstream configured", "route", line)
 	}
@@ -180,7 +181,12 @@ func runHealthcheck(args []string) int {
 		}
 		return 2
 	}
-	client := &http.Client{Timeout: *timeout}
+	// The healthcheck always talks to the local listener. Ignore
+	// HTTP_PROXY/HTTPS_PROXY even when the host has them set for egress.
+	client := &http.Client{
+		Timeout:   *timeout,
+		Transport: &http.Transport{Proxy: nil},
+	}
 	response, err := client.Get(*url)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "safeproxy healthcheck:", err)

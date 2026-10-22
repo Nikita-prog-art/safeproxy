@@ -8,6 +8,14 @@ listen:
   # and the proxy. Empty means no client authentication.
   token_env: SAFEPROXY_CLIENT_TOKEN
 
+server:
+  # docker-compose.yml maps SAFEPROXY_HTTP_PROXY / SAFEPROXY_HTTPS_PROXY /
+  # SAFEPROXY_NO_PROXY to HTTP_PROXY / HTTPS_PROXY / NO_PROXY here. For HTTPS
+  # upstreams the bearer remains inside TLS.
+  use_env_proxy: true
+  # Or one explicit proxy, reachable from inside the container:
+  # proxy_url: "http://host.docker.internal:3128"
+
 upstreams:
   opencode:
     auth:

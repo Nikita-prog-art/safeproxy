@@ -31,6 +31,14 @@ server:
   max_idle_conns_per_host: 16
   models_cache_ttl: 5m
   access_log: true
+  # Route upstream requests through HTTP_PROXY / HTTPS_PROXY / NO_PROXY.
+  # For HTTPS upstreams the bearer stays inside TLS: the proxy sees the host,
+  # not the token. Set false to always connect directly.
+  use_env_proxy: true
+  # Explicit proxy, taking precedence over the environment. Supports http,
+  # https, socks5, and socks5h. Credentials in the URL are used for
+  # Proxy-Authorization and are never logged.
+  proxy_url: ""
 
 log:
   level: info   # debug | info | warn | error

@@ -67,7 +67,8 @@ at all the defaults are:
 * DeepSeek with `DEEPSEEK_API_KEY`;
 * unknown models go to OpenCode Go;
 * `deepseek-chat`, `deepseek-reasoner`, `deepseek-flash`, and
-  `deepseek-v4-pro` go to the DeepSeek API.
+  `deepseek-v4-pro` go to the DeepSeek API;
+* upstream requests follow `HTTP_PROXY` / `HTTPS_PROXY` / `NO_PROXY` when set.
 
 Validate without starting:
 
@@ -229,6 +230,33 @@ networks:
 * `default` — egress to the providers;
 * `safeproxy_agents` (`internal: true`) — the only network the agent joins.
 
+### Upstream proxy / unreliable direct routes
+
+`HTTP_PROXY`, `HTTPS_PROXY`, and `NO_PROXY` from the proxy process are used
+for upstream connections by default (`server.use_env_proxy: true`). This is
+the practical escape hatch when direct access to `opencode.ai` or
+`api.deepseek.com` is unreliable or filtered. For HTTPS upstreams the bearer
+travels inside TLS, so the egress proxy sees the destination host but not the
+token. If you prefer explicit configuration, set `server.proxy_url` to
+`http://host:port`, `https://host:port`, `socks5://host:port`, or
+`socks5h://host:port`; it takes precedence over the environment.
+
+`NO_PROXY` follows Go's syntax: comma-separated hostnames, domain suffixes,
+IP addresses/CIDR blocks, or a single `*`. Shell-style wildcards such as
+`192.168.*` are not expanded; use `192.168.0.0/16` instead. The local
+healthcheck always connects directly and ignores the proxy variables.
+
+The compose file does **not** blindly inherit the host `HTTP_PROXY` /
+`HTTPS_PROXY`: those often point at `127.0.0.1`, which inside the container is
+the container itself. Set the explicitly named `SAFEPROXY_HTTP_PROXY`,
+`SAFEPROXY_HTTPS_PROXY`, and `SAFEPROXY_NO_PROXY` variables instead; they are
+forwarded to the safeproxy container as `HTTP_PROXY`, `HTTPS_PROXY`, and
+`NO_PROXY`. If the proxy listens on the Docker host, uncomment the
+`extra_hosts` block in `docker-compose.yml` and use
+`http://host.docker.internal:3128`. To force direct connections, set
+`server.use_env_proxy: false` in `config.docker.yaml` or use
+`server.proxy_url` for one explicit proxy.
+
 ```sh
 cp .env.example .env
 $EDITOR .env                                # DEEPSEEK_API_KEY=...
@@ -363,6 +391,8 @@ Codex / any Responses client: set `base_url` (or `OPENAI_BASE_URL`) to
 | `max_idle_conns_per_host` | `16` | per-host idle pool |
 | `models_cache_ttl` | `5m` | `/v1/models` cache; `0` disables |
 | `access_log` | `true` | one structured line per request (no bodies, no secrets) |
+| `use_env_proxy` | `true` | route upstream requests through `HTTP_PROXY` / `HTTPS_PROXY` / `NO_PROXY` |
+| `proxy_url` | empty | explicit proxy (`http`, `https`, `socks5`, `socks5h`), taking precedence over the environment |
 
 ### `upstreams.<name>`
 
@@ -409,8 +439,13 @@ What this protects:
   `OpenAI-Organization`, `X-Opencode-Client`, `X-Opencode-Org-Id`,
   `X-Opencode-Session`, `n-session`, `X-Request-Id`, and forwarding headers are
   stripped before the upstream request; the proxy sets its own;
-* the upstream request does not use `HTTP_PROXY`/`HTTPS_PROXY` from the
-  environment, so a proxy configured there cannot observe a bearer token;
+* upstream requests follow `HTTP_PROXY` / `HTTPS_PROXY` / `NO_PROXY` by
+  default (set `use_env_proxy: false` to force direct connections). For an
+  HTTPS upstream the bearer stays inside TLS, so the egress proxy sees the
+  hostname but not the token; for a plain-HTTP upstream it can see the bearer,
+  which is another reason to keep `base_url` on HTTPS;
+* a proxy URL may carry `Proxy-Authorization` credentials; those are never
+  logged and URL userinfo is redacted from transport error messages;
 * request and response bodies are never logged; access logs contain the path,
   model, upstream, status, timing, and request id only.
 

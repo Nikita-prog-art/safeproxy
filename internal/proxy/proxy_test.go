@@ -20,10 +20,11 @@ import (
 )
 
 type capturedRequest struct {
-	Method string
-	Path   string
-	Header http.Header
-	Body   []byte
+	Method     string
+	Path       string
+	RequestURI string
+	Header     http.Header
+	Body       []byte
 }
 
 type fakeUpstream struct {
@@ -40,10 +41,11 @@ func newFakeUpstream(t *testing.T, handler func(http.ResponseWriter, *http.Reque
 		body, _ := io.ReadAll(r.Body)
 		fake.mu.Lock()
 		fake.captured = append(fake.captured, capturedRequest{
-			Method: r.Method,
-			Path:   r.URL.Path,
-			Header: r.Header.Clone(),
-			Body:   body,
+			Method:     r.Method,
+			Path:       r.URL.Path,
+			RequestURI: r.RequestURI,
+			Header:     r.Header.Clone(),
+			Body:       body,
 		})
 		fake.mu.Unlock()
 		if fake.handler != nil {
@@ -643,6 +645,99 @@ func TestDescribeDoesNotLeakSecrets(t *testing.T) {
 		if strings.Contains(line, "oc-secret") || strings.Contains(line, "ds-secret") {
 			t.Fatalf("Describe leaked a secret: %s", line)
 		}
+	}
+}
+
+func TestExplicitProxy(t *testing.T) {
+	var mu sync.Mutex
+	var received []capturedRequest
+	egress := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		mu.Lock()
+		received = append(received, capturedRequest{
+			Method:     r.Method,
+			Path:       r.URL.Path,
+			RequestURI: r.RequestURI,
+			Header:     r.Header.Clone(),
+			Body:       body,
+		})
+		mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"id":"via-proxy","object":"chat.completion"}`))
+	}))
+	defer egress.Close()
+
+	cfg := newTestConfig(t, "http://upstream.invalid", "http://deepseek.invalid")
+	cfg.Server.ProxyURL = egress.URL
+	cfg.Server.UseEnvProxy = false
+	server := startProxy(t, cfg)
+
+	response, body := post(t, server.URL+"/v1/chat/completions",
+		`{"model":"glm-5.3","messages":[{"role":"user","content":"hi"}]}`, nil)
+	if response.StatusCode != http.StatusOK {
+		t.Fatalf("status = %s, body = %s", response.Status, body)
+	}
+	if !strings.Contains(string(body), "via-proxy") {
+		t.Fatalf("body = %s", body)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if len(received) != 1 {
+		t.Fatalf("egress proxy received %d requests", len(received))
+	}
+	request := received[0]
+	if !strings.HasPrefix(request.RequestURI, "http://upstream.invalid/inference/go/openai/v1/chat/completions") {
+		t.Fatalf("request URI = %q", request.RequestURI)
+	}
+	if got := request.Header.Get("Authorization"); got != "Bearer oc-secret" {
+		t.Fatalf("authorization at the proxy = %q", got)
+	}
+}
+
+func TestBuildProxyModes(t *testing.T) {
+	cases := []struct {
+		name    string
+		server  config.Server
+		mode    string
+		wantErr bool
+	}{
+		{"environment", config.Server{UseEnvProxy: true}, "environment", false},
+		{"direct", config.Server{UseEnvProxy: false}, "direct", false},
+		{"explicit", config.Server{UseEnvProxy: true, ProxyURL: "http://proxy:3128"}, "explicit", false},
+		{"bad", config.Server{ProxyURL: "://bad"}, "", true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			proxyFunc, mode, err := buildProxy(tc.server)
+			if tc.wantErr {
+				if err == nil {
+					t.Fatal("expected an error")
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			if mode != tc.mode {
+				t.Fatalf("mode = %q, want %q", mode, tc.mode)
+			}
+			if mode == "direct" && proxyFunc != nil {
+				t.Fatal("direct mode returned a proxy function")
+			}
+			if mode != "direct" && proxyFunc == nil {
+				t.Fatal("proxy mode returned a nil proxy function")
+			}
+		})
+	}
+}
+
+func TestBuildProxyErrorDoesNotLeak(t *testing.T) {
+	_, _, err := buildProxy(config.Server{ProxyURL: "http://user:supersecret@[::bad"})
+	if err == nil {
+		t.Fatal("malformed proxy URL accepted")
+	}
+	if strings.Contains(err.Error(), "supersecret") {
+		t.Fatalf("buildProxy error leaks proxy credentials: %v", err)
 	}
 }
 
