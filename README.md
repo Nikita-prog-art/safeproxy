@@ -35,7 +35,7 @@ Endpoints exposed by the proxy:
 | `POST` | `/v1/chat/completions` | forwarded to Chat Completions |
 | `POST` | `/v1/responses` | forwarded to the Responses API |
 | `POST` | `/v1/completions` | forwarded as-is (legacy; provider-dependent) |
-| `GET` | `/v1/models` | merged model list from the selected upstreams; a duplicate id is attributed to the upstream the bare model routes to |
+| `GET` | `/v1/models` | merged model list from the selected upstreams, enriched with models.dev metadata when available; a duplicate id is attributed to the upstream the bare model routes to |
 | `GET` | `/healthz`, `/readyz` | liveness/readiness |
 
 Path-prefixed variants force an upstream without touching the model name:
@@ -68,7 +68,8 @@ at all the defaults are:
 * unknown models go to OpenCode Go;
 * `deepseek-chat`, `deepseek-reasoner`, `deepseek-flash`, and
   `deepseek-v4-pro` go to the DeepSeek API;
-* upstream requests follow `HTTP_PROXY` / `HTTPS_PROXY` / `NO_PROXY` when set.
+* upstream requests follow `HTTP_PROXY` / `HTTPS_PROXY` / `NO_PROXY` when set;
+* `/v1/models` entries are enriched from `https://models.dev/api.json`.
 
 Validate without starting:
 
@@ -181,6 +182,62 @@ lives in `~/.dsh/.credentials.yaml`; inside Docker, mount that file read-only.
 DeepSeek's Responses API is stateless: clients must send the full context in
 `input` and cannot use `previous_response_id`. That is an upstream property,
 not something the proxy adds.
+
+## Model metadata
+
+OpenCode's public Go catalogue returns only `id`, `object`, `created`, and
+`owned_by`, so agents cannot see a model's context window, output limit,
+capabilities, or price. safeproxy fetches `https://models.dev/api.json` at
+startup, keeps it in memory, and refreshes it every 12 hours by default.
+
+Each upstream can name a models.dev provider:
+
+```yaml
+upstreams:
+  opencode:
+    catalog_provider: opencode-go   # default
+  deepseek:
+    catalog_provider: deepseek      # default
+```
+
+For every `/v1/models` entry with a matching id, the models.dev model object
+fills fields the upstream did not send: `name`, `description`, `family`,
+`reasoning`, `tool_call`, `structured_output`, `temperature`, `knowledge`,
+`release_date`, `last_updated`, `open_weights`, `status`, `cost`, `limit`, and
+the rest of the catalogue entry. The flat aliases used by DeepSeek's own
+catalogue are added as well:
+
+```json
+{
+  "id": "glm-5.2",
+  "object": "model",
+  "created": 1793017591,
+  "owned_by": "opencode",
+  "name": "GLM-5.2",
+  "description": "Open flagship GLM for long-horizon coding agents",
+  "family": "glm",
+  "context_window": 1000000,
+  "max_output_tokens": 131072,
+  "input_modalities": ["text"],
+  "output_modalities": ["text"],
+  "limit": {"context": 1000000, "output": 131072},
+  "cost": {"input": 1.4, "output": 4.4, "cache_read": 0.26}
+}
+```
+
+Upstream values always win: the catalogue only fills gaps, and `id`,
+`object`, `created`, and `owned_by` are never replaced. models.dev's
+`provider` block is dropped because it duplicates the configured base URL.
+Models missing from models.dev, or with a different id, are returned
+unchanged.
+
+`X-Safeproxy-Catalog` names the catalogue providers that matched and
+`X-Safeproxy-Catalog-Matches` counts the enriched entries. `GET /` reports the
+catalogue's load state, provider count, model count, and last error. The fetch
+is optional: if models.dev is unreachable, startup continues, inference and
+unenriched listings keep working, and the next refresh retries. Set
+`catalog_provider: ""` for one upstream or `catalog.enabled: false` globally to
+disable it.
 
 ## Routing
 
@@ -394,12 +451,25 @@ Codex / any Responses client: set `base_url` (or `OPENAI_BASE_URL`) to
 | `use_env_proxy` | `true` | route upstream requests through `HTTP_PROXY` / `HTTPS_PROXY` / `NO_PROXY` |
 | `proxy_url` | empty | explicit proxy (`http`, `https`, `socks5`, `socks5h`), taking precedence over the environment |
 
+### `catalog`
+
+| Field | Default | Meaning |
+|---|---|---|
+| `enabled` | `true` | fetch models.dev metadata and enrich `/v1/models` |
+| `url` | `https://models.dev/api.json` | catalogue document; point it at a mirror if needed |
+| `timeout` | `15s` | startup fetch and refresh timeout |
+| `refresh_interval` | `12h` | catalogue refresh period; `0` keeps the startup snapshot |
+
+The catalogue fetch uses the same egress proxy as inference, sends no
+credentials, and a failure is logged without stopping the proxy.
+
 ### `upstreams.<name>`
 
 | Field | Default | Meaning |
 |---|---|---|
 | `base_url` | provider default | upstream root; the proxy appends `/chat/completions`, `/responses`, `/models` |
 | `models_url` | OpenCode catalogue / `base_url + /models` | full URL for `GET /v1/models` |
+| `catalog_provider` | `opencode-go` / `deepseek` | models.dev provider id used to enrich `/v1/models`; empty disables enrichment for this upstream |
 | `disabled` | `false` | omit this upstream |
 | `auth.source` | `auto` | `auto`, `static`, `env`, `file`, `dsh_credentials`, `opencode_store` |
 | `auth.token` / `auth.file` / `auth.env` | — | static credential, rotating file, or environment variable |
@@ -482,6 +552,11 @@ Recommended hardening checklist:
   Completions.
 * The only request mutation is stripping a routing prefix from the top-level
   `model` field. Everything else is forwarded byte-for-byte.
+* The only response mutation is enrichment of `/v1/models` entries from
+  models.dev; inference responses and SSE streams are never modified.
+* models.dev is a third-party catalogue. Its ids must match the upstream id
+  exactly, and its limits, prices, and capabilities can lag behind the
+  provider. The proxy never overrides values the upstream already reports.
 * The only automatic retry is one retry after a `401` with a refreshed
   credential. `429` and `5xx` are returned to the client unchanged; retrying a
   billable generation is the client's decision.
@@ -507,6 +582,7 @@ Layout:
 ```
 cmd/safeproxy        flags, listener, graceful shutdown, healthcheck
 internal/config      YAML schema, defaults, validation
+internal/catalog     models.dev fetch, refresh, lookup
 internal/credentials env/file/DSH/live-OpenCode providers
 internal/routing     model -> upstream policy
 internal/session     x-opencode-session affinity policy
@@ -515,9 +591,10 @@ internal/proxy       HTTP handler, streaming, spool, models cache
 ```
 
 Tests cover the credential providers (including a real temporary SQLite
-store), routing and session policy, request spooling, and end-to-end proxy
-behaviour with fake upstreams: credential injection, header stripping, 401
-refresh, model rewriting, SSE streaming, model filtering, and body limits.
+store), routing and session policy, request spooling, catalogue loading and
+refresh, and end-to-end proxy behaviour with fake upstreams: credential
+injection, header stripping, 401 refresh, model rewriting, metadata
+enrichment, SSE streaming, model filtering, and body limits.
 
 ## License
 

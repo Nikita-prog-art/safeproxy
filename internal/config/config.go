@@ -62,9 +62,24 @@ func (d Duration) MarshalYAML() (any, error) { return time.Duration(d).String(),
 type Config struct {
 	Listen    Listen              `yaml:"listen"`
 	Server    Server              `yaml:"server"`
+	Catalog   Catalog             `yaml:"catalog"`
 	Log       Log                 `yaml:"log"`
 	Upstreams map[string]Upstream `yaml:"upstreams"`
 	Routing   Routing             `yaml:"routing"`
+}
+
+// Catalog configures model metadata enrichment from models.dev.
+type Catalog struct {
+	// Enabled fetches the catalogue at startup and periodically. A failed
+	// fetch is logged but never prevents the proxy from serving inference.
+	Enabled bool `yaml:"enabled"`
+	// URL is the models.dev document. Override it to use a mirror.
+	URL string `yaml:"url"`
+	// Timeout bounds the initial fetch and each refresh.
+	Timeout Duration `yaml:"timeout"`
+	// RefreshInterval is how often the catalogue is re-fetched. Zero keeps
+	// the startup snapshot for the lifetime of the process.
+	RefreshInterval Duration `yaml:"refresh_interval"`
 }
 
 // Listen controls the inbound HTTP listener.
@@ -122,6 +137,9 @@ type Upstream struct {
 	ModelsURL string            `yaml:"models_url"`
 	Auth      Auth              `yaml:"auth"`
 	Headers   map[string]string `yaml:"headers"`
+	// CatalogProvider is the models.dev provider id used to enrich this
+	// upstream's /v1/models entries. Empty disables enrichment.
+	CatalogProvider string `yaml:"catalog_provider"`
 	// OrgID is sent as x-opencode-org-id for OpenCode when the live store
 	// does not provide one.
 	OrgID   string  `yaml:"org_id"`
@@ -207,6 +225,12 @@ func Default() *Config {
 			Level:  "info",
 			Format: "text",
 		},
+		Catalog: Catalog{
+			Enabled:         true,
+			URL:             "https://models.dev/api.json",
+			Timeout:         Duration(15 * time.Second),
+			RefreshInterval: Duration(12 * time.Hour),
+		},
 		Upstreams: upstreams,
 		Routing: Routing{
 			DefaultUpstream: "opencode",
@@ -237,6 +261,7 @@ func defaultUpstreams() map[string]Upstream {
 			Headers: map[string]string{
 				"x-opencode-client": "cli",
 			},
+			CatalogProvider: "opencode-go",
 			Session: Session{
 				Enabled:      true,
 				Header:       "x-opencode-session",
@@ -252,7 +277,8 @@ func defaultUpstreams() map[string]Upstream {
 				Source: "auto",
 				Env:    "DEEPSEEK_API_KEY",
 			},
-			Headers: map[string]string{},
+			Headers:         map[string]string{},
+			CatalogProvider: "deepseek",
 			Session: Session{
 				Enabled:   false,
 				Header:    "x-opencode-session",
@@ -370,6 +396,9 @@ func (c *Config) Validate() error {
 	if strings.ContainsAny(c.Listen.Token, "\r\n") {
 		return fmt.Errorf("listen.token must not contain a newline")
 	}
+	if strings.ContainsAny(c.Catalog.URL, "\r\n") {
+		return fmt.Errorf("catalog.url must not contain a newline")
+	}
 	if c.Server.MaxRequestBytes <= 0 {
 		return fmt.Errorf("server.max_request_bytes must be positive")
 	}
@@ -390,6 +419,30 @@ func (c *Config) Validate() error {
 		}
 		if proxyURL.Host == "" {
 			return fmt.Errorf("server.proxy_url must include a host")
+		}
+	}
+	if c.Catalog.RefreshInterval.Std() < 0 {
+		return fmt.Errorf("catalog.refresh_interval must not be negative")
+	}
+	if c.Catalog.Enabled {
+		if strings.TrimSpace(c.Catalog.URL) == "" {
+			return fmt.Errorf("catalog.url must not be empty when catalog.enabled is true")
+		}
+		catalogURL, err := url.Parse(c.Catalog.URL)
+		if err != nil {
+			return fmt.Errorf("catalog.url is not a valid URL")
+		}
+		if catalogURL.Scheme != "http" && catalogURL.Scheme != "https" {
+			return fmt.Errorf("catalog.url must use http or https")
+		}
+		if catalogURL.Host == "" {
+			return fmt.Errorf("catalog.url must include a host")
+		}
+		if catalogURL.User != nil {
+			return fmt.Errorf("catalog.url must not contain userinfo")
+		}
+		if c.Catalog.Timeout.Std() <= 0 {
+			return fmt.Errorf("catalog.timeout must be positive when catalog.enabled is true")
 		}
 	}
 	switch strings.ToLower(c.Log.Level) {
@@ -478,6 +531,12 @@ func validateUpstream(name string, upstream Upstream) error {
 			return fmt.Errorf("upstream %q: models_url must not contain userinfo; use auth instead", name)
 		}
 	}
+	if upstream.CatalogProvider != strings.TrimSpace(upstream.CatalogProvider) {
+		return fmt.Errorf("upstream %q: catalog_provider must not have leading or trailing whitespace", name)
+	}
+	if strings.ContainsAny(upstream.CatalogProvider, "\r\n") {
+		return fmt.Errorf("upstream %q: catalog_provider must not contain a newline", name)
+	}
 	switch upstream.Auth.Source {
 	case "auto", "", "static", "env", "file", "dsh_credentials", "opencode_store":
 	default:
@@ -562,6 +621,13 @@ func (c *Config) Warnings() []string {
 	}
 	if c.Server.ProxyURL != "" && envProxyConfigured() {
 		out = append(out, "server.proxy_url is set: HTTP_PROXY/HTTPS_PROXY are ignored for upstream requests")
+	}
+	if !c.Catalog.Enabled {
+		for name, upstream := range c.Upstreams {
+			if !upstream.Disabled && upstream.CatalogProvider != "" {
+				out = append(out, fmt.Sprintf("upstream %s: catalog_provider is set but catalog.enabled is false: /v1/models will not be enriched", name))
+			}
+		}
 	}
 	for name, upstream := range c.Upstreams {
 		if upstream.Disabled {

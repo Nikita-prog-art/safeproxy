@@ -84,6 +84,11 @@ func run(args []string) int {
 		fmt.Println("configuration ok")
 		fmt.Println("listen:", cfg.Listen.Addr)
 		fmt.Println("upstream proxy:", handler.ProxyMode())
+		if cfg.Catalog.Enabled {
+			fmt.Println("model catalogue:", cfg.Catalog.URL)
+		} else {
+			fmt.Println("model catalogue: disabled")
+		}
 		for _, line := range handler.Describe() {
 			fmt.Println("upstream:", line)
 		}
@@ -99,6 +104,12 @@ func run(args []string) int {
 	}
 	for _, warning := range cfg.Warnings() {
 		logger.Warn(warning)
+	}
+
+	catalogCtx, stopCatalog := context.WithCancel(context.Background())
+	defer stopCatalog()
+	if err := handler.StartCatalog(catalogCtx); err != nil {
+		logger.Warn("model metadata unavailable; /v1/models stays unenriched", "error", err)
 	}
 
 	server := &http.Server{

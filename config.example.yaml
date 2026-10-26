@@ -40,6 +40,18 @@ server:
   # Proxy-Authorization and are never logged.
   proxy_url: ""
 
+catalog:
+  # OpenCode's catalogue reports only id/object/created/owned_by. safeproxy
+  # fetches models.dev at startup and fills in context windows, output
+  # limits, capabilities, prices, and descriptions for /v1/models.
+  enabled: true
+  # Point this at a mirror when models.dev is unreachable directly. The fetch
+  # uses the same egress proxy as inference and sends no credentials.
+  url: "https://models.dev/api.json"
+  timeout: 15s
+  # A failure is logged and retried; it never stops the proxy.
+  refresh_interval: 12h
+
 log:
   level: info   # debug | info | warn | error
   format: text  # text | json
@@ -50,6 +62,9 @@ upstreams:
     # Public model catalogue for this subscription. The inference endpoint
     # itself has no /models route.
     models_url: "https://opencode.ai/zen/go/v1/models"
+    # models.dev provider used to enrich GET /v1/models. Empty disables
+    # enrichment for this upstream.
+    catalog_provider: opencode-go
     auth:
       # auto: token > file > non-empty env > live OpenCode store.
       # Other values: static | env | file | dsh_credentials | opencode_store.
@@ -88,6 +103,7 @@ upstreams:
 
   deepseek:
     base_url: "https://api.deepseek.com"
+    catalog_provider: deepseek
     auth:
       source: auto
       env: DEEPSEEK_API_KEY

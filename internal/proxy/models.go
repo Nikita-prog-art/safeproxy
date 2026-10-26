@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"io"
 	"net/http"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -20,15 +21,17 @@ type modelsCacheEntry struct {
 	expires   time.Time
 	body      []byte
 	upstreams []string
+	catalog   string
+	enriched  int
 }
 
 func newModelsCache(ttl time.Duration) *modelsCache {
 	return &modelsCache{ttl: ttl, entries: make(map[string]modelsCacheEntry)}
 }
 
-func (c *modelsCache) get(key string) ([]byte, []string, bool) {
+func (c *modelsCache) get(key string) (modelsCacheEntry, bool) {
 	if c.ttl <= 0 {
-		return nil, nil, false
+		return modelsCacheEntry{}, false
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -37,34 +40,36 @@ func (c *modelsCache) get(key string) ([]byte, []string, bool) {
 		if ok {
 			delete(c.entries, key)
 		}
-		return nil, nil, false
+		return modelsCacheEntry{}, false
 	}
-	return entry.body, entry.upstreams, true
+	entry.body = append([]byte(nil), entry.body...)
+	entry.upstreams = append([]string(nil), entry.upstreams...)
+	return entry, true
 }
 
-func (c *modelsCache) put(key string, body []byte, upstreams []string) {
+func (c *modelsCache) put(key string, entry modelsCacheEntry) {
 	if c.ttl <= 0 {
 		return
 	}
 	c.mu.Lock()
 	c.entries[key] = modelsCacheEntry{
 		expires:   time.Now().Add(c.ttl),
-		body:      append([]byte(nil), body...),
-		upstreams: append([]string(nil), upstreams...),
+		body:      append([]byte(nil), entry.body...),
+		upstreams: append([]string(nil), entry.upstreams...),
+		catalog:   entry.catalog,
+		enriched:  entry.enriched,
 	}
 	c.mu.Unlock()
 }
 
 func (p *Proxy) handleModels(w http.ResponseWriter, r *http.Request, selected route, info *requestInfo) {
 	key := selected.upstream
-	if body, upstreams, ok := p.models.get(key); ok {
+	if entry, ok := p.models.get(key); ok {
 		info.Upstream = selected.upstream
 		w.Header().Set("Content-Type", "application/json")
-		if len(upstreams) > 0 {
-			w.Header().Set("X-Safeproxy-Upstreams", strings.Join(upstreams, ","))
-		}
+		setModelsHeaders(w, entry.upstreams, entry.catalog, entry.enriched)
 		w.WriteHeader(http.StatusOK)
-		_, _ = w.Write(body)
+		_, _ = w.Write(entry.body)
 		return
 	}
 
@@ -76,6 +81,7 @@ func (p *Proxy) handleModels(w http.ResponseWriter, r *http.Request, selected ro
 	type mergedModel struct {
 		raw      json.RawMessage
 		upstream string
+		enriched bool
 	}
 	order := make([]string, 0, 32)
 	byID := make(map[string]mergedModel)
@@ -93,7 +99,7 @@ func (p *Proxy) handleModels(w http.ResponseWriter, r *http.Request, selected ro
 		used = append(used, name)
 		for _, raw := range entries {
 			var entry map[string]any
-			if err := json.Unmarshal(raw, &entry); err != nil {
+			if err := json.Unmarshal(raw, &entry); err != nil || entry == nil {
 				continue
 			}
 			id, _ := entry["id"].(string)
@@ -103,20 +109,24 @@ func (p *Proxy) handleModels(w http.ResponseWriter, r *http.Request, selected ro
 			if _, hasOwner := entry["owned_by"]; !hasOwner {
 				entry["owned_by"] = name
 			}
+			existing, duplicate := byID[id]
+			if duplicate {
+				// If the bare model routes to this upstream, prefer this
+				// entry; otherwise keep the first one.
+				decision, err := p.router.Resolve(id, "")
+				if err != nil || decision.Upstream != name || existing.upstream == name {
+					continue
+				}
+			}
+			enrichedNow := p.enrichModel(entry, upstream.CatalogProvider)
 			encoded, err := json.Marshal(entry)
 			if err != nil {
 				continue
 			}
-			if existing, duplicate := byID[id]; duplicate {
-				// If the bare model routes to this upstream, prefer this
-				// entry; otherwise keep the first one.
-				if decision, err := p.router.Resolve(id, ""); err == nil && decision.Upstream == name && existing.upstream != name {
-					byID[id] = mergedModel{raw: encoded, upstream: name}
-				}
-				continue
+			byID[id] = mergedModel{raw: encoded, upstream: name, enriched: enrichedNow}
+			if !duplicate {
+				order = append(order, id)
 			}
-			byID[id] = mergedModel{raw: encoded, upstream: name}
-			order = append(order, id)
 		}
 	}
 
@@ -132,8 +142,12 @@ func (p *Proxy) handleModels(w http.ResponseWriter, r *http.Request, selected ro
 	}
 
 	merged := make([]json.RawMessage, 0, len(order))
+	enriched := 0
 	for _, id := range order {
 		merged = append(merged, byID[id].raw)
+		if byID[id].enriched {
+			enriched++
+		}
 	}
 	body, err := json.Marshal(map[string]any{
 		"object": "list",
@@ -144,12 +158,30 @@ func (p *Proxy) handleModels(w http.ResponseWriter, r *http.Request, selected ro
 		writeAPIError(w, http.StatusInternalServerError, "internal_error", "could not encode the model list")
 		return
 	}
-	p.models.put(key, body, used)
+	catalogHeader := strings.Join(p.catalogProviders(used), ",")
+	p.models.put(key, modelsCacheEntry{
+		body:      body,
+		upstreams: used,
+		catalog:   catalogHeader,
+		enriched:  enriched,
+	})
 
 	w.Header().Set("Content-Type", "application/json")
-	w.Header().Set("X-Safeproxy-Upstreams", strings.Join(used, ","))
+	setModelsHeaders(w, used, catalogHeader, enriched)
 	w.WriteHeader(http.StatusOK)
 	_, _ = w.Write(body)
+}
+
+// setModelsHeaders reports which upstreams and model catalogues contributed to
+// a listing.
+func setModelsHeaders(w http.ResponseWriter, upstreams []string, catalog string, enriched int) {
+	if len(upstreams) > 0 {
+		w.Header().Set("X-Safeproxy-Upstreams", strings.Join(upstreams, ","))
+	}
+	if catalog != "" {
+		w.Header().Set("X-Safeproxy-Catalog", catalog)
+		w.Header().Set("X-Safeproxy-Catalog-Matches", strconv.Itoa(enriched))
+	}
 }
 
 func (p *Proxy) fetchModels(ctx context.Context, upstream *Upstream) ([]json.RawMessage, error) {

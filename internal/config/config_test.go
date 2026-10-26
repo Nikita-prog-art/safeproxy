@@ -32,6 +32,18 @@ func TestDefaults(t *testing.T) {
 	if got := cfg.Routing.Models["deepseek-flash"]; got != "deepseek" {
 		t.Fatalf("deepseek-flash routes to %q", got)
 	}
+	if !cfg.Catalog.Enabled || cfg.Catalog.URL != "https://models.dev/api.json" {
+		t.Fatalf("catalog = %+v", cfg.Catalog)
+	}
+	if cfg.Catalog.Timeout.Std() != 15*time.Second || cfg.Catalog.RefreshInterval.Std() != 12*time.Hour {
+		t.Fatalf("catalog durations = %+v", cfg.Catalog)
+	}
+	if opencode.CatalogProvider != "opencode-go" {
+		t.Fatalf("opencode catalog provider = %q", opencode.CatalogProvider)
+	}
+	if cfg.Upstreams["deepseek"].CatalogProvider != "deepseek" {
+		t.Fatalf("deepseek catalog provider = %q", cfg.Upstreams["deepseek"].CatalogProvider)
+	}
 }
 
 func TestLoadMergesKnownUpstreamDefaults(t *testing.T) {
@@ -158,6 +170,16 @@ func TestValidateRejectsUnsafeConfiguration(t *testing.T) {
 			u.Auth.Source = "magic"
 			c.Upstreams["opencode"] = u
 		}, "auth.source"},
+		{"bad catalog scheme", func(c *Config) { c.Catalog.URL = "ftp://models.test/api.json" }, "catalog.url"},
+		{"catalog userinfo", func(c *Config) { c.Catalog.URL = "https://user:pass@models.test/api.json" }, "userinfo"},
+		{"empty catalog url", func(c *Config) { c.Catalog.URL = "" }, "catalog.url"},
+		{"zero catalog timeout", func(c *Config) { c.Catalog.Timeout = 0 }, "catalog.timeout"},
+		{"negative catalog refresh", func(c *Config) { c.Catalog.RefreshInterval = Duration(-time.Second) }, "catalog.refresh_interval"},
+		{"catalog provider newline", func(c *Config) {
+			u := c.Upstreams["opencode"]
+			u.CatalogProvider = "opencode\n-go"
+			c.Upstreams["opencode"] = u
+		}, "catalog_provider"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -217,6 +239,45 @@ func TestWarningsForDisabledEnvProxy(t *testing.T) {
 	}
 	if !found {
 		t.Fatalf("warnings = %#v", cfg.Warnings())
+	}
+}
+
+func TestWarningsForDisabledCatalog(t *testing.T) {
+	cfg := Default()
+	cfg.Listen.Addr = "127.0.0.1:8787"
+	cfg.Catalog.Enabled = false
+	found := false
+	for _, warning := range cfg.Warnings() {
+		if strings.Contains(warning, "catalog.enabled is false") {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("warnings = %#v", cfg.Warnings())
+	}
+}
+
+func TestLoadCatalogConfiguration(t *testing.T) {
+	path := writeTemp(t, `
+catalog:
+  url: "https://mirror.test/api.json"
+  refresh_interval: 1h
+upstreams:
+  opencode:
+    catalog_provider: opencode
+`)
+	cfg, err := Load(path)
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if cfg.Catalog.URL != "https://mirror.test/api.json" || cfg.Catalog.RefreshInterval.Std() != time.Hour {
+		t.Fatalf("catalog override = %+v", cfg.Catalog)
+	}
+	if !cfg.Catalog.Enabled || cfg.Catalog.Timeout.Std() != 15*time.Second {
+		t.Fatalf("catalog defaults lost = %+v", cfg.Catalog)
+	}
+	if cfg.Upstreams["opencode"].CatalogProvider != "opencode" {
+		t.Fatalf("catalog provider = %q", cfg.Upstreams["opencode"].CatalogProvider)
 	}
 }
 

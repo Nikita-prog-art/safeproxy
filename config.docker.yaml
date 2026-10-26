@@ -16,6 +16,12 @@ server:
   # Or one explicit proxy, reachable from inside the container:
   # proxy_url: "http://host.docker.internal:3128"
 
+catalog:
+  # models.dev metadata for /v1/models. The fetch uses the same egress proxy;
+  # a failure is logged and does not stop the proxy.
+  enabled: true
+  url: "https://models.dev/api.json"
+
 upstreams:
   opencode:
     auth:

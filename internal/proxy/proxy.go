@@ -18,6 +18,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/Nikita-prog-art/safeproxy/internal/catalog"
 	"github.com/Nikita-prog-art/safeproxy/internal/config"
 	"github.com/Nikita-prog-art/safeproxy/internal/credentials"
 	"github.com/Nikita-prog-art/safeproxy/internal/payload"
@@ -27,13 +28,14 @@ import (
 
 // Upstream is one configured provider.
 type Upstream struct {
-	Name    string
-	Base    url.URL
-	Models  *url.URL
-	Auth    credentials.Provider
-	Headers map[string]string
-	OrgID   string
-	Session *session.Resolver
+	Name            string
+	Base            url.URL
+	Models          *url.URL
+	Auth            credentials.Provider
+	Headers         map[string]string
+	CatalogProvider string
+	OrgID           string
+	Session         *session.Resolver
 }
 
 // Proxy is the safeproxy HTTP handler.
@@ -46,6 +48,7 @@ type Proxy struct {
 	prefixOrder []string
 	client      *http.Client
 	models      *modelsCache
+	catalog     *catalog.Catalog
 	version     string
 	proxyMode   string
 }
@@ -147,12 +150,13 @@ func New(cfg *config.Config, logger *slog.Logger, version string) (*Proxy, error
 			modelsURL = parsedModels
 		}
 		p.upstreams[name] = &Upstream{
-			Name:    name,
-			Base:    *parsed,
-			Models:  modelsURL,
-			Auth:    auth,
-			Headers: headers,
-			OrgID:   upstreamCfg.OrgID,
+			Name:            name,
+			Base:            *parsed,
+			Models:          modelsURL,
+			Auth:            auth,
+			Headers:         headers,
+			CatalogProvider: upstreamCfg.CatalogProvider,
+			OrgID:           upstreamCfg.OrgID,
 			Session: session.New(session.Config{
 				Enabled:            upstreamCfg.Session.Enabled,
 				Header:             upstreamCfg.Session.Header,
@@ -194,11 +198,50 @@ func New(cfg *config.Config, logger *slog.Logger, version string) (*Proxy, error
 		},
 	}
 	p.models = newModelsCache(cfg.Server.ModelsCacheTTL.Std())
+	if cfg.Catalog.Enabled {
+		p.catalog = catalog.New(catalog.Options{
+			URL:      cfg.Catalog.URL,
+			Timeout:  cfg.Catalog.Timeout.Std(),
+			Interval: cfg.Catalog.RefreshInterval.Std(),
+			Client:   p.client,
+			Logger:   logger,
+			Version:  version,
+		})
+	}
 	return p, nil
+}
+
+// LoadCatalog fetches the models.dev catalogue once. It is used by tests and
+// by callers that want the first listing enriched before serving requests.
+func (p *Proxy) LoadCatalog(ctx context.Context) error {
+	if p.catalog == nil {
+		return nil
+	}
+	return p.catalog.Load(ctx)
+}
+
+// StartCatalog loads the catalogue and starts periodic refreshes. The initial
+// load blocks for at most the configured catalogue timeout.
+func (p *Proxy) StartCatalog(ctx context.Context) error {
+	if p.catalog == nil {
+		return nil
+	}
+	return p.catalog.Start(ctx)
+}
+
+// CatalogStatus reports the catalogue state for diagnostics.
+func (p *Proxy) CatalogStatus() (catalog.Status, bool) {
+	if p.catalog == nil {
+		return catalog.Status{}, false
+	}
+	return p.catalog.Status(), true
 }
 
 // Close releases idle upstream connections.
 func (p *Proxy) Close() {
+	if p.catalog != nil {
+		p.catalog.Stop()
+	}
 	if p.client != nil {
 		p.client.CloseIdleConnections()
 	}
@@ -231,7 +274,11 @@ func (p *Proxy) Describe() []string {
 		if upstream.Models != nil {
 			models = upstream.Models.String()
 		}
-		out = append(out, fmt.Sprintf("%s -> %s (models: %s; auth: %s)", name, upstream.Base.String(), models, upstream.Auth.Describe()))
+		catalog := "disabled"
+		if upstream.CatalogProvider != "" && p.catalog != nil {
+			catalog = upstream.CatalogProvider
+		}
+		out = append(out, fmt.Sprintf("%s -> %s (models: %s; auth: %s; catalog: %s)", name, upstream.Base.String(), models, upstream.Auth.Describe(), catalog))
 	}
 	return out
 }
@@ -306,11 +353,26 @@ func (p *Proxy) handleRoot(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	endpoints := []string{"/v1/chat/completions", "/v1/responses", "/v1/models", "/healthz"}
-	writeJSON(w, http.StatusOK, map[string]any{
+	payload := map[string]any{
 		"service":   "safeproxy",
 		"version":   p.version,
 		"endpoints": endpoints,
-	})
+	}
+	if status, ok := p.CatalogStatus(); ok {
+		catalog := map[string]any{
+			"loaded":    status.Loaded,
+			"providers": status.Providers,
+			"models":    status.Models,
+		}
+		if !status.FetchedAt.IsZero() {
+			catalog["fetched_at"] = status.FetchedAt.UTC().Format(time.RFC3339)
+		}
+		if status.LastError != "" {
+			catalog["last_error"] = status.LastError
+		}
+		payload["catalog"] = catalog
+	}
+	writeJSON(w, http.StatusOK, payload)
 }
 
 func (p *Proxy) authorized(r *http.Request) bool {

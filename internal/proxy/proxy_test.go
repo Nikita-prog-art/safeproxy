@@ -3,6 +3,7 @@ package proxy
 import (
 	"bufio"
 	"bytes"
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -13,6 +14,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -562,6 +564,137 @@ func TestModelsMergeAndForced(t *testing.T) {
 	}
 	if !strings.Contains(string(body), "deepseek-flash") || strings.Contains(string(body), "glm-5.3") {
 		t.Fatalf("forced body = %s", body)
+	}
+}
+
+func TestModelsEnrichedFromCatalog(t *testing.T) {
+	var opencodeListings atomic.Int32
+	opencode := newFakeUpstream(t, func(w http.ResponseWriter, r *http.Request, body []byte) {
+		if r.URL.Path != "/zen/go/v1/models" {
+			t.Errorf("opencode path = %q", r.URL.Path)
+		}
+		opencodeListings.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"object":"list","data":[
+			{"id":"glm-5.2","object":"model","created":123},
+			{"id":"glm-5.3","object":"model","name":"Upstream GLM","context_window":999},
+			{"id":"unknown-model","object":"model"}
+		]}`))
+	})
+	deepseek := newFakeUpstream(t, func(w http.ResponseWriter, r *http.Request, body []byte) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"object":"list","data":[]}`))
+	})
+
+	catalogServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{
+			"opencode-go": {"models": {
+				"glm-5.2": {
+					"id": "glm-5.2",
+					"name": "GLM-5.2",
+					"description": "Open flagship GLM",
+					"family": "glm",
+					"limit": {"context": 1000000, "output": 131072},
+					"modalities": {"input": ["text"], "output": ["text"]},
+					"cost": {"input": 1.4, "output": 4.4},
+					"provider": {"api": "https://opencode.ai/inference/go/openai/v1"}
+				},
+				"glm-5.3": {
+					"id": "glm-5.3",
+					"name": "Catalog GLM",
+					"limit": {"context": 500000, "output": 65536}
+				}
+			}}
+		}`))
+	}))
+	defer catalogServer.Close()
+
+	cfg := newTestConfig(t, opencode.server.URL, deepseek.server.URL)
+	cfg.Catalog.URL = catalogServer.URL
+	cfg.Catalog.Timeout = config.Duration(5 * time.Second)
+	cfg.Server.ModelsCacheTTL = config.Duration(time.Minute)
+	if err := cfg.Validate(); err != nil {
+		t.Fatalf("Validate: %v", err)
+	}
+	handler, err := New(cfg, slog.New(slog.NewTextHandler(io.Discard, nil)), "test")
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	defer handler.Close()
+	if err := handler.LoadCatalog(context.Background()); err != nil {
+		t.Fatalf("LoadCatalog: %v", err)
+	}
+	server := httptest.NewServer(handler)
+	defer server.Close()
+
+	rootResponse, rootBody := get(t, server.URL+"/", nil)
+	if rootResponse.StatusCode != http.StatusOK || !strings.Contains(string(rootBody), `"loaded":true`) {
+		t.Fatalf("catalog status missing from root: %s %s", rootResponse.Status, rootBody)
+	}
+
+	for attempt := 1; attempt <= 2; attempt++ {
+		response, body := get(t, server.URL+"/v1/models", nil)
+		if response.StatusCode != http.StatusOK {
+			t.Fatalf("status = %s, body = %s", response.Status, body)
+		}
+		if got := response.Header.Get("X-Safeproxy-Catalog"); got != "opencode-go" {
+			t.Fatalf("catalog header = %q", got)
+		}
+		if got := response.Header.Get("X-Safeproxy-Catalog-Matches"); got != "2" {
+			t.Fatalf("catalog matches header = %q", got)
+		}
+
+		var list struct {
+			Data []map[string]any `json:"data"`
+		}
+		if err := json.Unmarshal(body, &list); err != nil {
+			t.Fatalf("decode: %v", err)
+		}
+		byID := make(map[string]map[string]any, len(list.Data))
+		for _, entry := range list.Data {
+			byID[entry["id"].(string)] = entry
+		}
+
+		glm := byID["glm-5.2"]
+		if glm == nil {
+			t.Fatalf("glm-5.2 missing: %s", body)
+		}
+		if glm["name"] != "GLM-5.2" || glm["description"] != "Open flagship GLM" {
+			t.Fatalf("catalog name/description missing: %#v", glm)
+		}
+		if glm["context_window"] != float64(1000000) || glm["max_output_tokens"] != float64(131072) {
+			t.Fatalf("token limits missing: %#v", glm)
+		}
+		limit, _ := glm["limit"].(map[string]any)
+		if limit["context"] != float64(1000000) {
+			t.Fatalf("limit missing: %#v", glm)
+		}
+		modalities, _ := glm["input_modalities"].([]any)
+		if len(modalities) != 1 || modalities[0] != "text" {
+			t.Fatalf("modalities missing: %#v", glm)
+		}
+		if glm["owned_by"] != "opencode" || glm["created"] != float64(123) {
+			t.Fatalf("upstream identity was overwritten: %#v", glm)
+		}
+		if _, hasProvider := glm["provider"]; hasProvider {
+			t.Fatalf("catalog provider block should be dropped: %#v", glm)
+		}
+
+		// Upstream values win over the catalogue.
+		upstreamGlm := byID["glm-5.3"]
+		if upstreamGlm["name"] != "Upstream GLM" || upstreamGlm["context_window"] != float64(999) {
+			t.Fatalf("upstream values were overwritten: %#v", upstreamGlm)
+		}
+
+		unknown := byID["unknown-model"]
+		if _, present := unknown["context_window"]; present {
+			t.Fatalf("unknown model was enriched: %#v", unknown)
+		}
+	}
+
+	if got := opencodeListings.Load(); got != 1 {
+		t.Fatalf("opencode listed %d times, want one cached listing", got)
 	}
 }
 
