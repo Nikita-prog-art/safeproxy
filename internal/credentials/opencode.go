@@ -136,9 +136,12 @@ func (p *opencodeStoreProvider) readDatabase(ctx context.Context) (Credential, e
 
 	queryCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
 	defer cancel()
+	query, err := credentialQuery(queryCtx, db)
+	if err != nil {
+		return Credential{}, err
+	}
 	var raw string
-	err = db.QueryRowContext(queryCtx,
-		`select value from credential where integration_id = 'opencode'`).Scan(&raw)
+	err = db.QueryRowContext(queryCtx, query).Scan(&raw)
 	if errors.Is(err, sql.ErrNoRows) {
 		return Credential{}, errors.New("no credential row for integration_id='opencode'")
 	}
@@ -146,6 +149,53 @@ func (p *opencodeStoreProvider) readDatabase(ctx context.Context) (Credential, e
 		return Credential{}, err
 	}
 	return parseStoredCredential([]byte(raw), "opencode-store:db")
+}
+
+// The CLI keeps one credential row per account it has ever used; logging in to
+// another account leaves the previous row behind. Its choice is the row flagged
+// `active`, so ordering by that first follows the CLI instead of picking an
+// abandoned (and usually expired) token. A store written before the flag
+// existed falls back to the newest time_updated, then to insertion order.
+const activeCredentialQuery = `select value from credential
+	where integration_id = 'opencode'
+	order by coalesce(active, 0) desc, time_updated desc, rowid desc
+	limit 1`
+
+// olderCredentialQuery is for stores whose credential table has neither
+// active nor time_updated.
+const olderCredentialQuery = `select value from credential
+	where integration_id = 'opencode'
+	order by rowid desc
+	limit 1`
+
+func credentialQuery(ctx context.Context, db *sql.DB) (string, error) {
+	rows, err := db.QueryContext(ctx, `pragma table_info(credential)`)
+	if err != nil {
+		return "", err
+	}
+	defer rows.Close()
+	columns := make(map[string]bool)
+	for rows.Next() {
+		var (
+			cid        int
+			name       string
+			typ        string
+			notNull    int
+			defaultV   sql.NullString
+			primaryKey int
+		)
+		if err := rows.Scan(&cid, &name, &typ, &notNull, &defaultV, &primaryKey); err != nil {
+			return "", err
+		}
+		columns[name] = true
+	}
+	if err := rows.Err(); err != nil {
+		return "", err
+	}
+	if columns["active"] && columns["time_updated"] {
+		return activeCredentialQuery, nil
+	}
+	return olderCredentialQuery, nil
 }
 
 func sqliteReadOnlyDSN(path string) string {

@@ -167,6 +167,54 @@ func TestOpenCodeSQLite(t *testing.T) {
 	}
 }
 
+func TestOpenCodeSQLitePicksActiveAccount(t *testing.T) {
+	dir := t.TempDir()
+	dbPath := filepath.Join(dir, "opencode.db")
+	db, err := sql.Open("sqlite", "file:"+dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(`create table credential (
+		id text primary key,
+		integration_id text,
+		label text not null,
+		value text not null,
+		connector_id text,
+		method_id text,
+		active integer,
+		time_created integer not null,
+		time_updated integer not null)`); err != nil {
+		t.Fatal(err)
+	}
+	// An older, abandoned account is written first; a plain SELECT would pick
+	// it. Only the row flagged active belongs to the account in use now.
+	if _, err := db.Exec(`insert into credential values
+		('cred-old','opencode','Personal','{"type":"oauth","access":"st-old","metadata":{"orgID":"org-old"}}',null,null,0,100,100),
+		('cred-new','opencode','Default','{"type":"oauth","access":"st-new","metadata":{"orgID":"wrk-new"}}',null,null,1,200,200)`); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	provider, err := New(Options{
+		Source:           "opencode_store",
+		OpenCodeDB:       dbPath,
+		OpenCodeAuthJSON: filepath.Join(dir, "auth.json"),
+		TTL:              0,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	credential, err := provider.Get(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if credential.Bearer != "st-new" || credential.OrgID != "wrk-new" {
+		t.Fatalf("credential = %+v", credential)
+	}
+}
+
 func TestOpenCodeOnlyAPIKeyIsRejected(t *testing.T) {
 	dir := t.TempDir()
 	authJSON := filepath.Join(dir, "auth.json")

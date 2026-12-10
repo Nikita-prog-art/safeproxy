@@ -125,6 +125,13 @@ without storing a copy that goes stale.
 The live store also supplies `metadata.orgID`, sent as
 `x-opencode-org-id`; `org_id` is a static fallback.
 
+The store keeps one row per account the CLI has ever signed in to, and signing
+in to another account leaves the previous row behind with an expired token. The
+proxy follows the CLI's choice: the row flagged `active` wins, then the newest
+`time_updated`, then insertion order. On a store written before the `active`
+flag existed it falls back to the legacy ordering. That keeps the proxy on the
+account the CLI is actually using after a subscription or account change.
+
 The inference endpoint has no `/models` route, so the default
 `models_url` for OpenCode is the public Go catalogue at
 `https://opencode.ai/zen/go/v1/models`. It is fetched with the same account
